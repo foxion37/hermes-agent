@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -177,6 +178,55 @@ def test_property_cli_notice_freshness_and_profile_isolation(events):
                     assert restored is not None and "reconnected" in format_restored_cli_notice(restored)
         if status == "stale":
             assert provider in format_stale_cli_notice(payload) or "hermes auth add" in format_stale_cli_notice(payload)
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["local", "root-pool"])
+@pytest.mark.parametrize(
+    ("row_state", "expected"),
+    [
+        pytest.param({"last_status": "ok"}, AuthHealthStatus.HEALTHY, id="live"),
+        pytest.param({"last_status": "dead"}, AuthHealthStatus.STALE, id="dead"),
+        pytest.param(
+            {"last_status": "exhausted", "last_error_code": 429, "last_error_reset_at": 4102444800},
+            AuthHealthStatus.HEALTHY, id="quota-cooldown",
+        ),
+    ],
+)
+def test_codex_health_checks_independent_login_after_singleton_quarantine(
+    tmp_path, monkeypatch, row_state, expected, inherited,
+):
+    """A profile's rejected singleton says nothing about a local or inherited pool login (#175640)."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "work"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-cli"))
+    marker = {"relogin_required": True, "code": "refresh_token_reused", "message": "old failure"}
+    row = {
+        "id": "other", "source": "manual:device_code", "auth_type": "oauth",
+        "access_token": "other-at", "refresh_token": "other-rt", **row_state,
+    }
+    pool = {"openai-codex": [row]}
+    marker_state = {"openai-codex": {"tokens": {}, "last_auth_error": marker}}
+    root_file, profile_file = root / "auth.json", profile / "auth.json"
+    root_file.write_text(json.dumps({"version": 1, "credential_pool": pool if inherited else {}}), encoding="utf-8")
+    profile_file.write_text(json.dumps({
+        "version": 1, "providers": marker_state, "credential_pool": {} if inherited else pool,
+    }), encoding="utf-8")
+    before = root_file.read_bytes(), profile_file.read_bytes()
+
+    health = evaluate_provider_auth_health("openai-codex", attempt_refresh=False)
+
+    assert health.status is expected
+    if expected is AuthHealthStatus.STALE:
+        assert health.reason is StaleReason.REFRESH_REJECTED
+        assert health.detail == "old failure"
+    else:
+        assert health.reason is None
+        assert health.detail == ""
+    assert (root_file.read_bytes(), profile_file.read_bytes()) == before
 
 
 @pytest.mark.parametrize(

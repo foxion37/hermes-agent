@@ -143,20 +143,27 @@ def _inspect_codex() -> _LocalGrant:
         _codex_access_token_is_expiring,
         resolve_codex_runtime_credentials,
     )
-    from hermes_cli.model_switch_providers import _cleared_login
 
     state = get_provider_auth_state("openai-codex")
-    has_pool = any(isinstance(r, dict) and r.get("auth_type") == AUTH_TYPE_OAUTH for r in read_credential_pool("openai-codex"))
-    if not state and not has_pool:
+    if not state and not any(
+        isinstance(row, dict) and row.get("auth_type") == AUTH_TYPE_OAUTH
+        for row in read_credential_pool("openai-codex")
+    ):
         return _LocalGrant("absent")
-    if state and _cleared_login(state):  # a marker beside live tokens predates the current login
-        return _LocalGrant("terminal", str(state["last_auth_error"].get("message") or "Codex OAuth session expired."))
     try:
-        access = str(resolve_codex_runtime_credentials(refresh_if_expiring=False, read_only=True).get("api_key") or "").strip()
+        creds = resolve_codex_runtime_credentials(refresh_if_expiring=False, read_only=True)
+        access = str(creds.get("api_key") or "").strip()
         if access and not _codex_access_token_is_expiring(access, CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS):
             return _LocalGrant("healthy")
     except AuthError as exc:
-        return _LocalGrant("terminal", str(exc)) if exc.relogin_required else _LocalGrant("healthy")
+        if not exc.relogin_required:
+            return _LocalGrant("healthy")
+        # The marker belongs to the rejected singleton. Report it only after
+        # ruling out a replacement login and independent pool credentials.
+        last_err = state.get("last_auth_error") if state else None
+        if isinstance(last_err, dict) and last_err.get("relogin_required"):
+            return _LocalGrant("terminal", str(last_err.get("message") or "Codex OAuth session expired."))
+        return _LocalGrant("terminal", str(exc))
     return _LocalGrant("needs_refresh")
 
 

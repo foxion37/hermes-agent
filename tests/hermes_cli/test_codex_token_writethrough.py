@@ -45,7 +45,10 @@ def test_profile_refresh_of_root_grant_writes_through_to_root(profile_env):
     profile_path, root_path = profile_env
     _write(root_path, {
         "version": 1,
-        "providers": {"openai-codex": {"auth_mode": "chatgpt", "tokens": _pair("old")}},
+        "providers": {"openai-codex": {
+            "auth_mode": "chatgpt", "tokens": _pair("old"),
+            "last_auth_error": {"relogin_required": True, "code": "refresh_token_reused"},
+        }},
         "credential_pool": {"openai-codex": [
             {"provider": "openai-codex", "source": "device_code", **_pair("old")}]},
     })
@@ -56,6 +59,7 @@ def test_profile_refresh_of_root_grant_writes_through_to_root(profile_env):
 
     root = _read(root_path)
     assert root["providers"]["openai-codex"]["tokens"] == rotated
+    assert "last_auth_error" not in root["providers"]["openai-codex"]
     assert root["credential_pool"]["openai-codex"][0]["refresh_token"] == rotated["refresh_token"]
     assert root["credential_pool"]["openai-codex"][0]["access_token"] == rotated["access_token"]
     # A profile copy would shadow root and disable the write-through on the next refresh (#74339).
